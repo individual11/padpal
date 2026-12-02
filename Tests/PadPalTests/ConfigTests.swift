@@ -82,4 +82,24 @@ import Testing
         #expect(readLayouts(Data("not json".utf8)) == nil)
         #expect(readLayouts(Data(#"{"something": "else"}"#.utf8)) == nil)
     }
+
+    @Test func configWithoutNewSettingsStillLoads() throws {
+        // A config.json written before the Settings window existed.
+        let old = #"{"layer": 1, "rim": "sweep", "profiles": [{"name": "Default", "bindings": {}}]}"#
+        let c = try JSONDecoder().decode(Config.self, from: Data(old.utf8))
+        #expect(c.brightness == nil)
+        #expect(c.darkWhenAsleep == false)
+        #expect(c.startup == "follow")
+        #expect(c.rimStyle == "sweep")
+    }
+
+    @Test func newSettingsRoundTrip() throws {
+        var c = Config.starter
+        c.brightness = 120
+        c.lightsOffWhenAsleep = true
+        c.startupLayout = "last"
+        let back = try JSONDecoder().decode(Config.self, from: JSONEncoder().encode(c))
+        #expect(back == c)
+        #expect(back.darkWhenAsleep && back.startup == "last" && back.brightness == 120)
+    }
 }

@@ -45,9 +45,17 @@ struct Config: Codable, Equatable {
     var sweepReverse: Bool?
     /// Holding this key on the main keyboard makes the pad use the first profile: cmd, alt, ctrl, shift or none.
     var defaultWhileHolding: String?
+    /// Brightness of the keys and rim while PadPal runs, 0-255; nil keeps the pad's own.
+    var brightness: Int?
+    /// Turns the pad's lights off while the Mac's screens sleep or it is locked.
+    var lightsOffWhenAsleep: Bool?
+    /// Which layout to use when the app starts: "follow" (the front app's) or "last" (the one picked last by hand).
+    var startupLayout: String?
 
     var rimStyle: String { rim ?? "fade" }
     var overrideKey: String { defaultWhileHolding ?? "cmd" }
+    var darkWhenAsleep: Bool { lightsOffWhenAsleep ?? false }
+    var startup: String { startupLayout ?? "follow" }
 
     static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("PadPal")

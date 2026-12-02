@@ -19,14 +19,12 @@ struct PadView: View {
             if state.connected && state.installed && state.offLayer { offLayer }
             if !state.inputAccess {
                 note("Allow PadPal under Input Monitoring to read the pad, then reopen the app.", "Open Settings") {
-                    PadListener.requestAccess()
-                    open("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+                    state.openInputMonitoringSettings()
                 }
             }
             if !state.accessibility {
                 note("Allow PadPal under Accessibility to send shortcuts.", "Open Settings") {
-                    Actions.requestAccessibility()
-                    open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    state.openAccessibilitySettings()
                 }
             }
             if let e = state.configError { note(e, nil, nil) }
@@ -39,8 +37,6 @@ struct PadView: View {
                 Text(m).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Divider()
-            settings
-            Divider()
             HStack {
                 Button("Edit layouts") { state.openEditor() }
                 Button("Reload") { state.reload() }
@@ -51,6 +47,9 @@ struct PadView: View {
                         .transition(.opacity)
                 }
                 Spacer()
+                Button { state.openSettings() } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(.borderless)
+                    .help("Settings")
                 Button { state.showAbout() } label: { Image(systemName: "info.circle") }
                     .buttonStyle(.borderless)
                     .help("About PadPal")
@@ -60,7 +59,6 @@ struct PadView: View {
         .padding(14)
         .frame(width: 380)
         .fixedSize(horizontal: false, vertical: true)
-        .background(GeometryReader { g in WindowFitter(height: g.size.height) })
         .animation(.easeInOut(duration: 0.25), value: state.reloadNote)
         .animation(.easeInOut(duration: 0.25), value: state.message)
         .animation(.easeInOut(duration: 0.25), value: state.connected)
@@ -84,17 +82,6 @@ struct PadView: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.secondary.opacity(0.1)))
     }
 
-    /// Layer names for the menus: "Layer 1 · 12 keys in use", "Layer 2 · PadPal ✓", "Layer 3 · empty".
-    private var layerItems: some View {
-        ForEach(0..<max(state.layers.count, 4), id: \.self) { i in
-            if i < state.layers.count {
-                Text("Layer \(i + 1) · \(state.layers[i].summary)\(state.layers[i].isPadPal ? " ✓" : "")").tag(i)
-            } else {
-                Text("Layer \(i + 1)").tag(i)
-            }
-        }
-    }
-
     /// Shown when none of the pad's layers has PadPal's keys yet.
     private var chooseLayer: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -106,7 +93,7 @@ struct PadView: View {
             HStack {
                 Picker("", selection: SwiftUI.Binding<Int>(
                     get: { state.config.layer }, set: { state.pickLayer($0) }
-                )) { layerItems }
+                )) { LayerItems(state: state) }
                 .labelsHidden().frame(maxWidth: 220)
                 Spacer()
                 Button("Set up pad") { state.setUp(layer: state.config.layer) }
@@ -154,49 +141,6 @@ struct PadView: View {
             }
             .labelsHidden()
             .frame(width: 170)
-        }
-    }
-
-    private var settings: some View {
-        VStack(spacing: 6) {
-            if state.connected && state.installed && state.padRead == .ok {
-                HStack {
-                    Text("Pad layer").font(.caption)
-                    Spacer()
-                    Picker("", selection: SwiftUI.Binding<Int>(
-                        get: { state.config.layer }, set: { state.chooseLayer($0) }
-                    )) { layerItems }
-                    .labelsHidden().frame(width: 190).controlSize(.small)
-                }
-            }
-            HStack {
-                Text("Rim on app switch").font(.caption)
-                Spacer()
-                Picker("", selection: SwiftUI.Binding<String>(
-                    get: { state.config.rimStyle }, set: { state.setRimStyle($0) }
-                )) {
-                    Text("Off").tag("off")
-                    Text("Instant").tag("instant")
-                    Text("Fade").tag("fade")
-                    Text("Rotate").tag("rotate")
-                    Text("Sweep").tag("sweep")
-                }
-                .labelsHidden().frame(width: 110).controlSize(.small)
-            }
-            HStack {
-                Text("Hold for Default layout").font(.caption)
-                Spacer()
-                Picker("", selection: SwiftUI.Binding<String>(
-                    get: { state.config.overrideKey }, set: { state.setOverrideKey($0) }
-                )) {
-                    Text("Command").tag("cmd")
-                    Text("Option").tag("alt")
-                    Text("Control").tag("ctrl")
-                    Text("Shift").tag("shift")
-                    Text("Nothing").tag("none")
-                }
-                .labelsHidden().frame(width: 110).controlSize(.small)
-            }
         }
     }
 
@@ -258,28 +202,19 @@ struct PadView: View {
             if let button, let action { Button(button, action: action).controlSize(.small) }
         }
     }
-
-    private func open(_ url: String) {
-        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
-    }
 }
 
-/// Keeps the menu-bar panel's window exactly as tall as its content. Without this the window
-/// stays at its old height when a notice disappears, leaving an empty strip at the bottom.
-private struct WindowFitter: NSViewRepresentable {
-    let height: CGFloat
+/// Layer names for the layer menus: "Layer 1 · 12 keys in use", "Layer 2 · PadPal ✓", "Layer 3 · empty".
+struct LayerItems: View {
+    @ObservedObject var state: AppState
 
-    func makeNSView(context: Context) -> NSView { NSView() }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        let height = height
-        DispatchQueue.main.async {
-            guard let w = view.window, height > 0 else { return }
-            let content = w.contentRect(forFrameRect: w.frame)
-            guard abs(content.height - height) > 0.5 else { return }
-            var frame = w.frameRect(forContentRect: NSRect(x: 0, y: 0, width: content.width, height: height))
-            frame.origin = NSPoint(x: w.frame.minX, y: w.frame.maxY - frame.height)   // keep the top edge in place
-            w.setFrame(frame, display: true)
+    var body: some View {
+        ForEach(0..<max(state.layers.count, 4), id: \.self) { i in
+            if i < state.layers.count {
+                Text("Layer \(i + 1) · \(state.layers[i].summary)\(state.layers[i].isPadPal ? " ✓" : "")").tag(i)
+            } else {
+                Text("Layer \(i + 1)").tag(i)
+            }
         }
     }
 }
@@ -306,17 +241,4 @@ private func makeGlyph(filled: Bool) -> NSImage {
     }
     image.isTemplate = true
     return image
-}
-
-struct PadPalApp: App {
-    @StateObject private var state = AppState()
-
-    var body: some Scene {
-        MenuBarExtra {
-            PadView(state: state)
-        } label: {
-            Image(nsImage: state.connected ? menuBarGlyph : menuBarGlyphEmpty)
-        }
-        .menuBarExtraStyle(.window)
-    }
 }

@@ -4,7 +4,7 @@ import Foundation
 enum Main {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard let cmd = args.first, !cmd.hasPrefix("-") else { PadPalApp.main(); return }
+        guard let cmd = args.first, !cmd.hasPrefix("-") else { MainActor.assumeIsolated { PadPalApp.main() }; return }
         exit(runCommand(cmd, Array(args.dropFirst())))
     }
 
