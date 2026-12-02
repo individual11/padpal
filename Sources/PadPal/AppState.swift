@@ -25,7 +25,12 @@ final class AppState: ObservableObject {
     private var padGen = 0
     @Published var inputAccess = false
     @Published var accessibility = false
-    @Published var pinned: String?            // profile name pinned by hand; nil = follow the front app
+    @Published var pinned: String? {          // profile name pinned by hand; nil = follow the front app
+        // Only a layout picked by hand is remembered; going back to Follow keeps the last one.
+        didSet { if let pinned { UserDefaults.standard.set(pinned, forKey: "lastLayout") } }
+    }
+    /// The rim's brightness as the pad had it before PadPal changed anything, 0-255.
+    @Published var padBrightness = 255
     @Published var frontApp: String?
     @Published var flash: String?             // input pressed most recently
     /// A passing notice under the pad picture; clears itself after a few seconds.
@@ -53,6 +58,8 @@ final class AppState: ObservableObject {
     @Published var editorInput = "top1"      // slot selected in the layout editor
     @Published var editorProfile = ""        // profile shown in the layout editor
     private var editorWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+    private var aboutWindow: NSWindow?
     @Published var recording = false         // the editor is waiting for a shortcut to be pressed
     @Published var recordingStep: Int?       // macro step the shortcut is for; -1 appends each press; nil is the slot's own
     @Published var macroSheet = false        // the macro step sheet is open
@@ -63,6 +70,11 @@ final class AppState: ObservableObject {
     private var status: String?               // Claude status shown on the rim, if any
     private let rimGen = Counter()            // bumped to cancel a rim animation in flight
     private let rim = RimState()
+    private let brightGen = Counter()         // bumped so only the latest brightness change is sent
+    /// The pad's lights are off because the screens are asleep or the Mac is locked.
+    private var dark = false
+    private var screensAsleep = false
+    private var screenLocked = false
 
     var profile: Profile {
         if let name = pinned, let p = config.profiles.first(where: { $0.name == name }) { return p }
@@ -72,6 +84,10 @@ final class AppState: ObservableObject {
     init() {
         (config, configError) = Config.load()
         frontApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if config.startup == "last", let last = UserDefaults.standard.string(forKey: "lastLayout"),
+           config.profiles.contains(where: { $0.name == last }) {
+            pinned = last
+        }
 
         pad.onConnection = { [weak self] up in
             DispatchQueue.main.async { self?.connectionChanged(up) }
@@ -100,6 +116,19 @@ final class AppState: ObservableObject {
         }
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("local.padpal.edit"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.openEditor() }
+        }
+        // Lights off while the screens sleep or the Mac is locked, if that setting is on.
+        let ws = NSWorkspace.shared.notificationCenter
+        for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.willSleepNotification, true),
+                               (NSWorkspace.screensDidWakeNotification, false)] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.screensAsleep = asleep; self?.updateDark() }
+            }
+        }
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.screenLocked = locked; self?.updateDark() }
+            }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.restoreLightsNow() }
@@ -149,27 +178,38 @@ final class AppState: ObservableObject {
         guard up else { installed = false; layers = []; snapshot = nil; padRead = .pending; setOffLayer(false); return }
         padRead = .pending
         let layer = config.layer
+        let chosen = config.brightness
+        let isDark = dark
         io.async { [pad, rim] in
             var keys = pad.light(.keys), glow = pad.light(.glow)
             if let saved = SavedLights.load() {
                 // The app last exited without restoring the pad, so what the pad shows now is ours, not its own.
                 keys = saved.keys; glow = saved.glow
-                rim.full = saved.brightness; rim.level = saved.brightness
-                pad.setBrightness(.glow, UInt8(saved.brightness))
+                rim.original = saved.brightness
+                // Files from before key brightness was saved: earlier versions never changed it, so the pad's value is its own.
+                rim.keysOriginal = saved.keyBrightness ?? pad.brightness(.keys).map(Int.init)
             } else if let k = keys, let g = glow {
-                if let b = pad.brightness(.glow), b > 0 { rim.full = Int(b); rim.level = Int(b) }
-                SavedLights(keys: k, glow: g, brightness: rim.full).save()
+                if let b = pad.brightness(.glow), b > 0 { rim.original = Int(b) }
+                rim.keysOriginal = pad.brightness(.keys).map(Int.init)
+                SavedLights(keys: k, glow: g, brightness: rim.original, keyBrightness: rim.keysOriginal).save()
             }
+            rim.full = chosen ?? rim.original
+            rim.level = isDark ? 0 : rim.full
+            pad.setBrightness(.glow, UInt8(rim.level))
+            if let k = rim.keyLevel(chosen) { pad.setBrightness(.keys, UInt8(isDark ? 0 : k)) }
+            let original = rim.original
             // One failed request spoils a whole reading, so try twice before giving up.
             let snap = pad.backup() ?? pad.backup()
             let fallback = snap == nil ? pad.isInstalled(layer: layer) : false
             DispatchQueue.main.async {
                 guard gen == self.padGen else { return }
+                self.padBrightness = original
                 self.originalKeys = keys
                 self.originalGlow = glow
                 self.setOffLayer(false)
                 self.take(snap, installedIfUnread: fallback)
                 self.applyLight()
+                if self.dark { self.lightsOff() }
             }
         }
     }
@@ -260,7 +300,7 @@ final class AppState: ObservableObject {
     // MARK: Lighting
 
     func applyLight() {
-        guard connected, let original = originalKeys else { return }
+        guard connected, !dark, let original = originalKeys else { return }
         let p = profile
         let want = offLayer ? original : (p.hue.map { Light(effect: 1, hue: $0, sat: p.sat ?? 255) } ?? original)
         io.async { [pad] in pad.setLight(.keys, want) }
@@ -269,7 +309,7 @@ final class AppState: ObservableObject {
 
     /// Moves the rim to the current profile's color, using the chosen transition.
     private func applyRim() {
-        guard connected, status == nil, let original = originalGlow else { return }
+        guard connected, !dark, status == nil, let original = originalGlow else { return }
         let style = config.rimStyle
         let p = profile
         let target = style == "off" || offLayer ? original : (p.hue.map { Light(effect: 1, hue: $0, sat: p.sat ?? 255) } ?? original)
@@ -341,6 +381,7 @@ final class AppState: ObservableObject {
         }
         guard let want else { status = nil; applyRim(); return }
         status = state
+        guard !dark else { return }   // shown on the rim when the lights come back
         _ = rimGen.next()
         io.async { [pad, rim] in
             if rim.level != rim.full { pad.setBrightness(.glow, UInt8(rim.full)); rim.level = rim.full }
@@ -403,10 +444,87 @@ final class AppState: ObservableObject {
         config.save()
     }
 
+    // MARK: Settings
+
+    /// Sets the brightness of the keys and rim, 0-255; nil goes back to the pad's own.
+    /// `save` is false while a slider is being dragged, so the file is written once at the end.
+    func setBrightness(_ value: Int?, save: Bool = true) {
+        config.brightness = value
+        if save { config.save() }
+        guard connected else { return }
+        let gen = brightGen.next()
+        let isDark = dark
+        io.async { [pad, rim, brightGen] in
+            guard brightGen.value == gen else { return }
+            rim.full = value ?? rim.original
+            guard !isDark else { return }
+            rim.level = rim.full
+            pad.setBrightness(.glow, UInt8(rim.full))
+            if let k = rim.keyLevel(value) { pad.setBrightness(.keys, UInt8(k)) }
+        }
+    }
+
+    func setDarkWhenAsleep(_ on: Bool) {
+        config.lightsOffWhenAsleep = on
+        config.save()
+        updateDark()
+    }
+
+    func setStartupLayout(_ value: String) {
+        config.startupLayout = value
+        config.save()
+    }
+
+    /// Lights off while the screens sleep or the Mac is locked (when that setting is on), back on after.
+    private func updateDark() {
+        let want = config.darkWhenAsleep && (screensAsleep || screenLocked)
+        guard want != dark else { return }
+        dark = want
+        if want {
+            lightsOff()
+        } else if connected {
+            let chosen = config.brightness
+            io.async { [pad, rim] in
+                rim.level = rim.full
+                rim.shown = nil   // repaint the rim, whatever it showed before
+                pad.setBrightness(.glow, UInt8(rim.full))
+                if let k = rim.keyLevel(chosen) { pad.setBrightness(.keys, UInt8(k)) }
+            }
+            applyLight()
+            if let status { showStatus(status) }   // a status that arrived or stayed on while dark
+        }
+    }
+
+    private func lightsOff() {
+        guard connected else { return }
+        _ = rimGen.next()     // stop a rim animation, which would bring the brightness back up
+        io.async { [pad, rim] in
+            rim.level = 0
+            pad.setBrightness(.glow, 0)
+            // Without the keys' own brightness there would be no way to bring them back, so leave them be.
+            if rim.keysOriginal != nil { pad.setBrightness(.keys, 0) }
+        }
+    }
+
+    func openInputMonitoringSettings() {
+        PadListener.requestAccess()
+        open("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+    }
+
+    func openAccessibilitySettings() {
+        Actions.requestAccessibility()
+        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    }
+
+    private func open(_ url: String) {
+        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+    }
+
     private func restoreLightsNow() {
         let keys = originalKeys, glow = originalGlow
         io.sync { [pad, rim] in
-            pad.setBrightness(.glow, UInt8(rim.full))
+            pad.setBrightness(.glow, UInt8(rim.original))
+            if let k = rim.keysOriginal { pad.setBrightness(.keys, UInt8(k)) }
             if let keys { pad.setLight(.keys, keys) }
             if let glow { pad.setLight(.glow, glow) }
         }
@@ -439,11 +557,13 @@ final class AppState: ObservableObject {
     }
 
     func showAbout() {
-        let credits = NSAttributedString(
-            string: "Per-app layouts and colors for the Work Louder Creator Micro.\nAn independent project, not affiliated with Work Louder.",
-            attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+        if aboutWindow == nil { aboutWindow = makeWindow("About PadPal", AboutView(state: self)) }
+        present(aboutWindow)
+    }
+
+    func openSettings() {
+        if settingsWindow == nil { settingsWindow = makeWindow("PadPal Settings", SettingsView(state: self)) }
+        present(settingsWindow)
     }
 
     func openEditor() {
@@ -454,19 +574,44 @@ final class AppState: ObservableObject {
             w.isReleasedWhenClosed = false
             w.contentViewController = NSHostingController(rootView: EditorView(state: self))
             w.center()
+            watchClose(w)
             editorWindow = w
-            // Back to a menu-bar-only app once the editor closes.
-            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
-                MainActor.assumeIsolated { _ = NSApp.setActivationPolicy(.accessory) }
-            }
         }
         if !config.profiles.contains(where: { $0.name == editorProfile }) { editorProfile = profile.name }
-        // While the editor is open, behave like a normal app: Dock icon and Command-Tab entry.
-        NSApp.setActivationPolicy(.regular)
-        editorWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        present(editorWindow)
         // Don't start with the cursor in the Label field, where stray typing would rename a key.
         DispatchQueue.main.async { [weak self] in self?.editorWindow?.makeFirstResponder(nil) }
+    }
+
+    /// A small fixed-size window sized to its SwiftUI content.
+    private func makeWindow<V: View>(_ title: String, _ view: V) -> NSWindow {
+        let w = NSWindow(contentViewController: NSHostingController(rootView: view))
+        w.title = title
+        w.styleMask = [.titled, .closable]
+        w.isReleasedWhenClosed = false
+        w.center()
+        watchClose(w)
+        return w
+    }
+
+    /// While one of PadPal's windows is open, behave like a normal app: Dock icon and Command-Tab entry.
+    private func present(_ w: NSWindow?) {
+        NSApp.setActivationPolicy(.regular)
+        w?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Back to a menu-bar-only app once the last of PadPal's windows closes.
+    private func watchClose(_ w: NSWindow) {
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let closing = note.object as? NSWindow
+                let others = [self.editorWindow, self.settingsWindow, self.aboutWindow]
+                    .compactMap { $0 }.filter { $0 !== closing && $0.isVisible }
+                if others.isEmpty { _ = NSApp.setActivationPolicy(.accessory) }
+            }
+        }
     }
 
     /// Call after the editor changes the config: saves it and refreshes the pad's colors.
@@ -707,6 +852,7 @@ struct SavedLights: Codable {
     var keys: Light
     var glow: Light
     var brightness: Int
+    var keyBrightness: Int?
     static let file = Config.dir.appendingPathComponent("original-lights.json")
     static func load() -> SavedLights? {
         (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(SavedLights.self, from: $0) }
@@ -725,8 +871,17 @@ final class Counter: @unchecked Sendable {
 /// What the rim currently shows; only touched on the pad I/O queue.
 final class RimState: @unchecked Sendable {
     var shown: Light?
-    var full = 255      // the rim's normal brightness, read from the pad
+    var original = 255  // the rim's brightness as the pad had it, put back when PadPal quits
+    var keysOriginal: Int?  // the same for the keys, when the pad reported it
+    var full = 255      // the rim's normal brightness while PadPal runs
     var level = 255     // brightness right now (lower only part-way through a fade)
+
+    /// Brightness to give the keys: the chosen one, or their own. Nil when their own is unknown,
+    /// because then a change could never be undone.
+    func keyLevel(_ chosen: Int?) -> Int? {
+        guard let own = keysOriginal else { return nil }
+        return chosen ?? own
+    }
 }
 
 /// Backup, install and restore steps shared by the app and the command line.
