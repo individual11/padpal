@@ -26,7 +26,8 @@ final class AppState: ObservableObject {
     @Published var inputAccess = false
     @Published var accessibility = false
     @Published var pinned: String? {          // profile name pinned by hand; nil = follow the front app
-        didSet { UserDefaults.standard.set(pinned, forKey: "lastLayout") }
+        // Only a layout picked by hand is remembered; going back to Follow keeps the last one.
+        didSet { if let pinned { UserDefaults.standard.set(pinned, forKey: "lastLayout") } }
     }
     /// The rim's brightness as the pad had it before PadPal changed anything, 0-255.
     @Published var padBrightness = 255
@@ -178,21 +179,24 @@ final class AppState: ObservableObject {
         padRead = .pending
         let layer = config.layer
         let chosen = config.brightness
+        let isDark = dark
         io.async { [pad, rim] in
             var keys = pad.light(.keys), glow = pad.light(.glow)
             if let saved = SavedLights.load() {
                 // The app last exited without restoring the pad, so what the pad shows now is ours, not its own.
                 keys = saved.keys; glow = saved.glow
                 rim.original = saved.brightness
-                rim.keysOriginal = saved.keyBrightness
+                // Files from before key brightness was saved: earlier versions never changed it, so the pad's value is its own.
+                rim.keysOriginal = saved.keyBrightness ?? pad.brightness(.keys).map(Int.init)
             } else if let k = keys, let g = glow {
                 if let b = pad.brightness(.glow), b > 0 { rim.original = Int(b) }
                 rim.keysOriginal = pad.brightness(.keys).map(Int.init)
                 SavedLights(keys: k, glow: g, brightness: rim.original, keyBrightness: rim.keysOriginal).save()
             }
-            rim.full = chosen ?? rim.original; rim.level = rim.full
-            pad.setBrightness(.glow, UInt8(rim.full))
-            if let k = chosen ?? rim.keysOriginal { pad.setBrightness(.keys, UInt8(k)) }
+            rim.full = chosen ?? rim.original
+            rim.level = isDark ? 0 : rim.full
+            pad.setBrightness(.glow, UInt8(rim.level))
+            if let k = rim.keyLevel(chosen) { pad.setBrightness(.keys, UInt8(isDark ? 0 : k)) }
             let original = rim.original
             // One failed request spoils a whole reading, so try twice before giving up.
             let snap = pad.backup() ?? pad.backup()
@@ -367,7 +371,7 @@ final class AppState: ObservableObject {
 
     /// Shows a Claude status on the rim: working, waiting, done or clear.
     func showStatus(_ state: String) {
-        guard connected, !dark, !offLayer else { return }
+        guard connected, !offLayer else { return }
         let want: Light?
         switch state {
         case "working": want = Light(effect: 3, hue: 11, sat: 255)    // breathing orange
@@ -377,6 +381,7 @@ final class AppState: ObservableObject {
         }
         guard let want else { status = nil; applyRim(); return }
         status = state
+        guard !dark else { return }   // shown on the rim when the lights come back
         _ = rimGen.next()
         io.async { [pad, rim] in
             if rim.level != rim.full { pad.setBrightness(.glow, UInt8(rim.full)); rim.level = rim.full }
@@ -455,7 +460,7 @@ final class AppState: ObservableObject {
             guard !isDark else { return }
             rim.level = rim.full
             pad.setBrightness(.glow, UInt8(rim.full))
-            if let k = value ?? rim.keysOriginal { pad.setBrightness(.keys, UInt8(k)) }
+            if let k = rim.keyLevel(value) { pad.setBrightness(.keys, UInt8(k)) }
         }
     }
 
@@ -483,9 +488,10 @@ final class AppState: ObservableObject {
                 rim.level = rim.full
                 rim.shown = nil   // repaint the rim, whatever it showed before
                 pad.setBrightness(.glow, UInt8(rim.full))
-                if let k = chosen ?? rim.keysOriginal { pad.setBrightness(.keys, UInt8(k)) }
+                if let k = rim.keyLevel(chosen) { pad.setBrightness(.keys, UInt8(k)) }
             }
             applyLight()
+            if let status { showStatus(status) }   // a status that arrived or stayed on while dark
         }
     }
 
@@ -495,7 +501,8 @@ final class AppState: ObservableObject {
         io.async { [pad, rim] in
             rim.level = 0
             pad.setBrightness(.glow, 0)
-            pad.setBrightness(.keys, 0)
+            // Without the keys' own brightness there would be no way to bring them back, so leave them be.
+            if rim.keysOriginal != nil { pad.setBrightness(.keys, 0) }
         }
     }
 
@@ -868,6 +875,13 @@ final class RimState: @unchecked Sendable {
     var keysOriginal: Int?  // the same for the keys, when the pad reported it
     var full = 255      // the rim's normal brightness while PadPal runs
     var level = 255     // brightness right now (lower only part-way through a fade)
+
+    /// Brightness to give the keys: the chosen one, or their own. Nil when their own is unknown,
+    /// because then a change could never be undone.
+    func keyLevel(_ chosen: Int?) -> Int? {
+        guard let own = keysOriginal else { return nil }
+        return chosen ?? own
+    }
 }
 
 /// Backup, install and restore steps shared by the app and the command line.

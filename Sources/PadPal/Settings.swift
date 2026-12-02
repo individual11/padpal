@@ -84,9 +84,16 @@ struct SettingsView: View {
             }
         } else {
             LabeledContent("Pad layer") {
-                Text(!state.connected ? "Plug in the pad to change this"
-                     : state.padRead == .ok ? "Set up the pad from the menu-bar panel" : "Reading the pad…")
-                    .foregroundStyle(.secondary)
+                if state.connected && state.padRead == .failed {
+                    HStack {
+                        Text("Couldn't read the pad").foregroundStyle(.secondary)
+                        Button("Try again") { state.reload() }.controlSize(.small)
+                    }
+                } else {
+                    Text(!state.connected ? "Plug in the pad to change this"
+                         : state.padRead == .ok ? "Set up the pad from the menu-bar panel" : "Reading the pad…")
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
